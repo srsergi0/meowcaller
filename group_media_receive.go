@@ -24,7 +24,10 @@ type decodedParticipantAudio struct {
 	PID           uint32
 	HasPID        bool
 	SSRC          uint32
+	PayloadType   uint8
+	Sequence      uint16
 	Timestamp     uint32
+	Marker        bool
 	PCM           []float32
 }
 
@@ -36,7 +39,10 @@ type unprotectedParticipantMedia struct {
 	HasPID        bool
 	Header        rtp.RtpHeader
 	Payload       []byte
-	receiver      *participantAudioReceiver
+	// Audio is the voice packet of the same participant this packet carried, if any; Payload
+	// is without it.
+	Audio    *decodedParticipantAudio
+	receiver *participantAudioReceiver
 }
 
 type participantAudioReceiver struct {
@@ -55,6 +61,9 @@ type participantAudioReceiver struct {
 	appDataPipe   *MediaPipeline
 	srtcp         *mediaSrtcpReceiver
 	decoder       participantAudioDecoder
+	// auxiliaryROC is the ROC state of the streams read only for the audio they carry.
+	auxiliaryROC map[uint32]*srtp.RecvRocTracker
+	arrived      *lateAudioFilter // of the audio stream, sent alone or carried
 }
 
 type installedGroupRawEpoch struct {
@@ -116,6 +125,7 @@ type participantReceiveRegistry struct {
 	installedEpoch   installedGroupRawEpoch
 	hasEpoch         bool
 	log              zerolog.Logger
+	carriedUnread    sync.Once
 }
 
 func newParticipantReceiveRegistry(
@@ -204,6 +214,7 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 		videoSSRC: videoSSRC, appDataSSRC: appDataSSRC,
 		pipe: pipe, videoPipe: videoPipe, appDataPipe: appDataPipe,
 		srtcp: srtcpReceiver, decoder: r.decoderFactory(),
+		arrived: newLateAudioFilter(),
 	}, nil
 }
 
@@ -728,7 +739,10 @@ func (r *participantReceiveRegistry) RekeyFallback(peerLID string) error {
 	return nil
 }
 
-func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedParticipantMedia, bool) {
+// UnprotectVideo decrypts a packet of a participant's camera. Audio it carries is split off
+// and decoded only if multiParty (engineCall.multiParty): a 1:1 call's payload stays as it
+// always was, whatever its rosters name, and the first such packet is logged.
+func (r *participantReceiveRegistry) UnprotectVideo(packet []byte, multiParty bool) (unprotectedParticipantMedia, bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/cbe1446dabb5842362b1a4362d4100ec15d8254f/datasheets/group-media-key-epoch.md#L104-L136
 	header, ok := rtp.ParseRtpHeader(packet)
 	if !ok {
@@ -747,7 +761,69 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedP
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
-	return receiver.unprotectedMedia(authenticatedHeader, payload), true
+	var audio *decodedParticipantAudio
+	if rest, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil && !multiParty {
+		r.carriedUnread.Do(func() {
+			r.log.Warn().Msg("a video packet of a 1:1 call carries audio, which is not read there")
+		})
+	} else if carried != nil {
+		payload, audio = rest, receiver.decodeCarried(carried, r.log)
+	}
+	media := receiver.unprotectedMedia(authenticatedHeader, payload)
+	media.Audio = audio
+	return media, true
+}
+
+// UnprotectAuxiliary returns the audio carried by a packet of a participant's stream that
+// is read for nothing else, such as video FEC. Not for a 1:1 call, as UnprotectVideo.
+func (r *participantReceiveRegistry) UnprotectAuxiliary(packet []byte) *decodedParticipantAudio {
+	header, ok := rtp.ParseRtpHeader(packet)
+	if !ok {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	receiver := r.bySRTCPSSRC[header.Ssrc]
+	if receiver == nil {
+		return nil
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	roc := receiver.auxiliaryROC[header.Ssrc]
+	if roc == nil {
+		roc = &srtp.RecvRocTracker{}
+	}
+	_, payload, ok := receiver.pipe.unprotect(packet, roc)
+	if !ok {
+		return nil
+	}
+	if receiver.auxiliaryROC == nil {
+		receiver.auxiliaryROC = make(map[uint32]*srtp.RecvRocTracker)
+	}
+	receiver.auxiliaryROC[header.Ssrc] = roc
+	if _, carried := rtp.SplitCarriedAudio(packet, payload); carried != nil {
+		return receiver.decodeCarried(carried, r.log)
+	}
+	return nil
+}
+
+// decodeCarried decodes the audio packet carried by an authenticated packet of r's other
+// streams, nil if it is refused: another participant's, or a late or repeated one. r.mu must
+// be held.
+func (r *participantAudioReceiver) decodeCarried(carried []byte, log zerolog.Logger) *decodedParticipantAudio {
+	header, ok := rtp.ParseRtpHeader(carried)
+	size, sized := rtp.RtpHeaderByteLength(carried)
+	if !ok || !sized || size >= len(carried) || header.Ssrc != r.ssrc ||
+		!rtp.IsWhatsappOpusRtpPayload(header.PayloadType) || r.arrived.late(r.ssrc, header.SequenceNumber) ||
+		!r.pipe.acceptCarried(header.SequenceNumber) {
+		return nil
+	}
+	r.arrived.accept(r.ssrc, header.SequenceNumber)
+	audio, ok := r.decodeAudio(header, carried[size:], log)
+	if !ok {
+		return nil
+	}
+	return &audio
 }
 
 func (r *participantReceiveRegistry) UnprotectAppData(packet []byte) (unprotectedParticipantMedia, bool) {
@@ -869,20 +945,40 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
+	receiver.arrived.accept(authenticatedHeader.Ssrc, authenticatedHeader.SequenceNumber)
+	return receiver.decodeAudio(authenticatedHeader, payload, r.log)
+}
+
+// decodeAudio decodes one authenticated audio packet, sent alone or carried by another.
+// r.mu must be held.
+func (r *participantAudioReceiver) decodeAudio(header rtp.RtpHeader, payload []byte, log zerolog.Logger) (decodedParticipantAudio, bool) {
 	if header.PayloadType == rtp.RtpPayloadTypeOpusRED {
 		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/red.rs#L32-L95
-		frames, err := mlow.DepackSplitRed(payload, r.log)
+		frames, err := mlow.DepackSplitRed(payload, log)
 		if err != nil {
-			r.log.Debug().Err(err).Uint32("ssrc", header.Ssrc).Msg("dropping malformed RED audio")
+			log.Debug().Err(err).Uint32("ssrc", header.Ssrc).Msg("dropping malformed RED audio")
 			return decodedParticipantAudio{}, false
 		}
 		payload = frames[len(frames)-1].Data // the current frame is last, after the redundant ones
 	}
-	pcm := receiver.decoder.Decode(payload)
 	return decodedParticipantAudio{
-		ParticipantID: receiver.participantID,
-		UserJID:       receiver.userJID, DeviceJID: receiver.deviceJID,
-		PID: receiver.pid, HasPID: receiver.hasPID, SSRC: authenticatedHeader.Ssrc,
-		Timestamp: authenticatedHeader.Timestamp, PCM: pcm,
+		ParticipantID: r.participantID,
+		UserJID:       r.userJID, DeviceJID: r.deviceJID,
+		PID: r.pid, HasPID: r.hasPID, SSRC: header.Ssrc, PayloadType: header.PayloadType,
+		Sequence: header.SequenceNumber, Timestamp: header.Timestamp, Marker: header.Marker,
+		PCM: r.decoder.Decode(payload),
 	}, true
+}
+
+// lateAudio reports whether an audio packet is late or was heard already, alone or carried.
+func (r *participantReceiveRegistry) lateAudio(header rtp.RtpHeader) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	receiver := r.bySSRC[header.Ssrc]
+	if receiver == nil {
+		return false
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	return receiver.arrived.late(header.Ssrc, header.SequenceNumber)
 }

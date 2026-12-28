@@ -926,8 +926,67 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 
 	buf := make([]byte, 1500)
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
-	lateAudio := newLateAudioFilter()
-	var lateAudioDropped uint64
+	var carriedIn, lateAudioDropped uint64
+	// heardAudio takes one decoded audio packet, sent alone or carried by another packet.
+	heardAudio := func(audio decodedParticipantAudio) {
+		audioReception.Observe(audio.SSRC, audio.Sequence, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
+		e.c.diag.Emit("rtp", map[string]any{
+			"event": "in", "ssrc": audio.SSRC, "seq": audio.Sequence,
+			"ts": audio.Timestamp, "pt": audio.PayloadType, "marker": audio.Marker,
+			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
+		})
+		e.c.diag.Emit("srtp", map[string]any{
+			"event": "frame_authenticated", "ssrc": audio.SSRC, "seq": audio.Sequence,
+			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
+		})
+		e.c.diag.Emit("media_in", map[string]any{
+			"seq": audio.Sequence, "samples": len(audio.PCM),
+			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
+		})
+		mixedMode := groupMixing.Load()
+		playoutLocked := false
+		if !mixedMode {
+			audioPlayoutMu.Lock()
+			playoutLocked = true
+			mixedMode = groupMixing.Load()
+		}
+		if mixedMode {
+			audioMixer.Add(audio.ParticipantID, audio.PCM)
+		} else {
+			_, sink := callPlayerSink(call)
+			playoutStarted, playoutErr := audioPlayout.Push(audio.Timestamp, audio.PCM, sink)
+			if playoutErr != nil {
+				log.Warn().Err(playoutErr).Msg("failed to write timestamp-aligned WhatsApp audio")
+			}
+			if playoutStarted {
+				log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
+			}
+		}
+		if playoutLocked {
+			audioPlayoutMu.Unlock()
+		}
+		if rtpIn++; rtpIn == 1 {
+			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
+			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
+			if call != nil {
+				call.setPhase(CallPhaseActive)
+				if fn := call.onReadyFn(); fn != nil {
+					fn()
+				}
+			}
+		}
+	}
+	// carriedAudio is the voice inside packets of other streams, which the audio stream then
+	// lacks; its first packet is logged.
+	carriedAudio := func(audio *decodedParticipantAudio) {
+		if audio == nil {
+			return
+		}
+		if carriedIn++; carriedIn == 1 {
+			log.Info().Uint32("ssrc", audio.SSRC).Msg("first audio carried inside another stream's packet")
+		}
+		heardAudio(*audio)
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1082,7 +1141,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		// Demux H.264 (PT 97) to video and emit Annex-B access units on the marker bit.
 		// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/call/callmanager_video.go#L86-L126
 		if kind == mediaPayloadVideo {
-			media, vunok := audioReceivers.UnprotectVideo(pkt)
+			media, vunok := audioReceivers.UnprotectVideo(pkt, e.multiParty(callID))
 			if !vunok {
 				if videoUnprotectFail++; videoUnprotectFail == 1 {
 					log.Warn().
@@ -1093,6 +1152,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				e.c.diag.Emit("video", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
 				continue
 			}
+			carriedAudio(media.Audio)
 			vh = media.Header
 			videoState := videoReceiveStates[media.receiver]
 			if videoState == nil {
@@ -1192,6 +1252,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		}
 		if kind != mediaPayloadAudio {
+			if e.multiParty(callID) {
+				carriedAudio(audioReceivers.UnprotectAuxiliary(pkt))
+			}
 			log.Debug().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Msg("dropping unknown RTP payload")
 			e.c.diag.Emit("rtp", map[string]any{
 				"event": "unknown_payload", "pt": vh.PayloadType, "ssrc": vh.Ssrc,
@@ -1199,7 +1262,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			})
 			continue
 		}
-		if lateAudio.late(vh.Ssrc, vh.SequenceNumber) {
+		if audioReceivers.lateAudio(vh) {
 			if lateAudioDropped++; lateAudioDropped == 1 {
 				log.Debug().Uint32("ssrc", vh.Ssrc).Uint16("seq", vh.SequenceNumber).Msg("dropping late or duplicate audio RTP")
 			}
@@ -1214,53 +1277,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			e.c.diag.Emit("srtp", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "bytes": n})
 			continue
 		}
-		lateAudio.accept(vh.Ssrc, vh.SequenceNumber)
-		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
-		e.c.diag.Emit("rtp", map[string]any{
-			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
-			"ts": audio.Timestamp, "pt": vh.PayloadType, "marker": vh.Marker,
-			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
-		})
-		e.c.diag.Emit("srtp", map[string]any{
-			"event": "frame_authenticated", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
-			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
-		})
-		e.c.diag.Emit("media_in", map[string]any{
-			"seq": vh.SequenceNumber, "samples": len(audio.PCM),
-			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
-		})
-		mixedMode := groupMixing.Load()
-		playoutLocked := false
-		if !mixedMode {
-			audioPlayoutMu.Lock()
-			playoutLocked = true
-			mixedMode = groupMixing.Load()
-		}
-		if mixedMode {
-			audioMixer.Add(audio.ParticipantID, audio.PCM)
-		} else {
-			_, sink := callPlayerSink(call)
-			playoutStarted, playoutErr := audioPlayout.Push(audio.Timestamp, audio.PCM, sink)
-			if playoutErr != nil {
-				log.Warn().Err(playoutErr).Msg("failed to write timestamp-aligned WhatsApp audio")
-			}
-			if playoutStarted {
-				log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
-			}
-		}
-		if playoutLocked {
-			audioPlayoutMu.Unlock()
-		}
-		if rtpIn++; rtpIn == 1 {
-			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
-			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
-			if call != nil {
-				call.setPhase(CallPhaseActive)
-				if fn := call.onReadyFn(); fn != nil {
-					fn()
-				}
-			}
-		}
+		heardAudio(audio)
 	}
 }
 

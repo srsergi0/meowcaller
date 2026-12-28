@@ -7,6 +7,14 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### media/carried-audio — `implemented`
+
+- The voice that a group member's video and video FEC packets carry is split off
+  and decoded. It was fed to the H.264 depacketizer or dropped, so parts of what
+  they said were lost. The late-packet filter covers audio sent either way. A
+  1:1 call's packets stay as they were; the first one with audio is logged.
+  Ported from yoxcu/meowcaller (32e4208d, ba9ee43d). Not tried live.
+
 ### engine/group-video — `implemented`
 
 - A group member's video state 4 no longer turns our camera on. A 1:1 call whose
