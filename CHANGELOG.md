@@ -7,6 +7,12 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine/group-video — `implemented`
+
+- A group member's video state 4 no longer turns our camera on. A 1:1 call whose
+  roster names only the peer still upgrades to video. Ported from
+  yoxcu/meowcaller (e702cade, 6cf4ff10).
+
 ### engine/group_control — `implemented`
 
 - A group update without a relay keeps the relay already allocated. When one

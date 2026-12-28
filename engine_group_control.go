@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/purpshell/meowcaller/signaling"
 	waBinary "github.com/polymorfa/hypermeow/binary"
@@ -148,6 +149,20 @@ func callControlParticipant(envelope *signaling.CallControlEnvelope) types.JID {
 	return envelope.From.ToNonAD()
 }
 
+// countOtherMembers counts the roster's accounts that are not ours, by LID or phone number.
+func countOtherMembers(participants []groupCallParticipant, self []types.JID) int {
+	others := 0
+	for _, participant := range participants {
+		if !slices.ContainsFunc(self, func(own types.JID) bool {
+			own = own.ToNonAD()
+			return !own.IsEmpty() && (own == participant.JID.ToNonAD() || own == participant.PN.ToNonAD())
+		}) {
+			others++
+		}
+	}
+	return others
+}
+
 func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/65b1dbf33f365db7392e438c3e3bf3651decb6cf/datasheets/group-media-receive.md#L83-L100
 	if update.CallID == "" {
@@ -187,6 +202,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	stored := cloneGroupCallUpdate(update)
 	receivers := m.groupReceivers
 	e.mu.Unlock()
+	members := countOtherMembers(stored.Participants, e.c.groupSelfJIDs())
 
 	if receivers != nil {
 		if err := receivers.ApplyGroupUpdate(stored); err != nil {
@@ -212,6 +228,9 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		// A roster change leaves the relay out when its allocation stays the same.
 		stored.Relay = m.groupUpdate.Relay
 	}
+	// A call placed, joined or offered as a group call has group set before its first
+	// roster; a second member besides us makes a 1:1 call one, for good.
+	m.peerOnly = (m.peerOnly || !m.group) && members < 2
 	m.group = true
 	m.groupUpdate = &stored
 	if !update.CallCreator.IsEmpty() {

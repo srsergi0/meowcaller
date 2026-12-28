@@ -145,6 +145,7 @@ type engineCall struct {
 	appDataTx         *appDataSender
 	rekeyPeer         func(string) error
 	group             bool
+	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call (multiParty)
 	groupUpdate       *groupCallUpdate
 	groupReceivers    *participantReceiveRegistry
 	groupRawEpoch     []byte
@@ -1441,6 +1442,18 @@ func (e *engine) ackVideoStanza(callNode *waBinary.Node) {
 	e.c.log.Debug().Str("id", ack.AttrGetter().String("id")).Msg("sent type=video ack")
 }
 
+// multiParty reports whether m is a call of more than the peer and us: placed, joined or
+// offered as a group call, or a 1:1 call that got a second member. The caller holds e.mu.
+func (m *engineCall) multiParty() bool { return m.group && !m.peerOnly }
+
+// multiParty is engineCall.multiParty of the call, false once it is over. It takes e.mu.
+func (e *engine) multiParty(callID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	return m != nil && m.multiParty()
+}
+
 // onVideoStanza handles an inbound standalone <video> state stanza — the peer's video
 // on/off and device orientation — and fires the Call's OnVideoState listener. whatsmeow
 // surfaces no event for it (same as mute_v2), so it is intercepted here.
@@ -1479,9 +1492,11 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 	case signaling.VideoStateDisabled, signaling.VideoStateStopped:
 		m.remoteVideo = false
 	case signaling.VideoStateUpgradeAccept:
-		m.localVideo = true
-		m.videoGate = false
-		announceEnabled = true
+		if !m.multiParty() { // no one member of a group call turns our camera on for all
+			m.localVideo = true
+			m.videoGate = false
+			announceEnabled = true
+		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
 		m.peerVideoUpgrade = false
 		if m.videoGate {
